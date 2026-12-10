@@ -1,9 +1,9 @@
 Synology FileStation Client API
 =================
 
-This is a PHP Library that consume Synology FileStation APIs. The library is being updated. A small SynologyDrive support has appeared.
+This PHP library uses the Synology File Station and Synology Drive APIs.
 
-* SYNO.Api :
+* SYNO.API:
   * connect
   * disconnect
   * getAvailableApi
@@ -21,7 +21,7 @@ This is a PHP Library that consume Synology FileStation APIs. The library is bei
   * uploadFile
   * download
   * delete
-* SYNO.DriveStation:
+* SYNO.SynologyDrive:
   * connect
   * disconnect
   * getInfo
@@ -31,20 +31,159 @@ This is a PHP Library that consume Synology FileStation APIs. The library is bei
   * createFolder
   * deleteFolder
 
+Requirements
+------------
 
+Version 0.4.0 requires PHP 8.2 or newer and the cURL and JSON extensions.
+Load Composer's autoloader before using either client.
+
+Both clients accept the NAS hostname or IP address, port, protocol, default API
+version and whether to verify TLS certificates. Pass the address without a
+scheme or path. The default settings are HTTP, port 80, API version 1 and TLS
+verification disabled. For HTTPS, pass the HTTPS port and enable certificate
+verification explicitly, as in the examples below.
+
+Connecting and disconnecting
+-----------------------------
+
+Call `connect($username, $password, $sessionName = null)` before authenticated
+operations. It returns the client after validating the session ID returned by
+Synology. The initial session name is `FileStation`. If you supply a custom
+name, subsequent calls without a name reuse the last successful login's name.
+`disconnect()` logs out of the same session, clears the session ID after success
+and returns the client. If no session is open, it returns the client immediately.
+Call it explicitly to handle logout failures. The destructor attempts cleanup
+with any open session.
+
+`isConnected()` reports whether the client holds a session ID locally.
+`getSessionName()` returns the configured session name. `getSessionId()` returns
+the ID as a string, or throws `SynologyException` if there is no session.
+Treat the ID as a credential.
+
+Two-factor authentication
+-------------------------
+
+Pass the current one-time password as a string to keep any leading zeroes.
+For a login, `SynologyException::getCode()` returns `403` when DSM requires
+OTP and `404` when DSM rejects the supplied OTP.
+
+```php
+// Example credentials and a synthetic OTP. Replace them with values at runtime.
+$synology->connect('example-user', 'example-password', otpCode: '012345');
+$synology->disconnect();
+```
+
+To register a trusted device, explicitly enable the device token during an
+OTP login and provide a device name. If DSM issues a `did`, read it with
+`getDeviceId()` before disconnecting. A successful login with no issued
+identifier returns `null` from that getter. Reuse an issued identifier with
+the same device name. DSM can then accept a login without a fresh OTP.
+
+```php
+$synology->connect(
+    'example-user',
+    'example-password',
+    otpCode: '012345',
+    enableDeviceToken: true,
+    deviceName: 'example-worker'
+);
+$did = $synology->getDeviceId();
+$synology->disconnect();
+
+if ($did !== null) {
+    // At a later login, use the identifier retrieved from secure application storage.
+    $synology->connect(
+        'example-user',
+        'example-password',
+        deviceName: 'example-worker',
+        deviceId: $did
+    );
+    $synology->disconnect();
+}
+```
+
+Use the HTTPS configuration with certificate verification shown below. An OTP
+is for one login. A `did` is a reusable credential that may let the application
+skip OTP, so protect it alongside the account credentials. The package keeps the
+active session ID and any newly issued device ID in memory only. Successful
+logout clears both values on the client. The application controls any longer
+retention of the device ID.
+
+OTP and trusted device requests use `SYNO.API.Auth` version 6. See the
+[DSM Login Web API Guide](https://kb.synology.com/en-uk/DG/DSM_Login_Web_API_Guide/3).
+
+Results and errors
+------------------
+
+The API sends a JSON envelope containing `success` and, for operations that
+return data, `data`. The client unwraps `data` into a PHP array. The keys
+depend on the DSM API and version. For example, `getAvailableApi()` returns
+the map keyed by API name, and Drive's `getTeamFolders()` returns the list
+payload with its `items` field. Read and sharing methods expecting an array
+require that payload. `createFolder()`, `delete()`, `uploadFile()` and Drive's
+`deleteFolder()` return the data array or `true` for a success acknowledgement
+without data. `download()` returns a string containing the file or archive bytes.
+Use `download($path, 'download')` to request an attachment when downloading JSON
+files that can contain a Synology error envelope.
+
+Catch `SynologyException` for failed authentication, API errors, malformed
+responses, unexpected HTTP status, cURL failures and timeouts. `getCode()`
+returns the Synology error code when available, or `0` for errors without an
+API code. `getMessage()` returns a locally defined message. As of 0.4.0,
+replace checks for an `error_code` or `error_message` result with exception
+handling.
+
+Debugging
+---------
+
+Call `activateDebug()` before the requests you want to inspect. Debugging
+writes the API name, HTTP status and API method to standard output. It omits
+request URLs, parameter values and response bodies. Enable it when the caller
+can accept diagnostic output on stdout.
 
 Usage for FileStationClient Synology Api:
+
 ```php
-$synology = new FileStationClient('192.168.10.5', 5000, 'http', 1);
-$synology->activateDebug();
-$synology->connect('admin', 'xxxx');
-print_r($synology->getAvailableApi());
-``` 
-Usage for DriveStationClient Synology Api:
-```php
-$synology = new FileStationClient('192.168.10.5', 5000, 'http', 1);
-$synology->activateDebug();
-$synology->connect('admin', 'xxxx');
-print_r($synology->getInfo('type: private || team', 'path')); 
-print_r($synology->getDir('type: private || team', 'path', 'name')); 
+require 'vendor/autoload.php';
+
+use Kazio73\SynologyApiClient\Client\FileStationClient;
+use Kazio73\SynologyApiClient\Client\SynologyException;
+
+$synology = new FileStationClient('nas.example.test', 5001, 'https', 1, true);
+
+// $username and $password are supplied by the calling application.
+try {
+    $synology->connect($username, $password);
+    print_r($synology->getAvailableApi());
+    $synology->disconnect();
+} catch (SynologyException $e) {
+    fprintf(STDERR, 'Synology error %d: %s%s', $e->getCode(), $e->getMessage(), PHP_EOL);
+}
 ```
+
+Usage for DriveStationClient Synology Api:
+
+```php
+require 'vendor/autoload.php';
+
+use Kazio73\SynologyApiClient\Client\DriveStationClient;
+use Kazio73\SynologyApiClient\Client\SynologyException;
+
+$synology = new DriveStationClient('nas.example.test', 5001, 'https', 1, true);
+
+// $username and $password are supplied by the calling application.
+try {
+    $synology->connect($username, $password);
+    print_r($synology->getInfo('private'));
+    print_r($synology->getDir('team', '/Projects', 0, 25));
+    $synology->disconnect();
+} catch (SynologyException $e) {
+    fprintf(STDERR, 'Synology error %d: %s%s', $e->getCode(), $e->getMessage(), PHP_EOL);
+}
+```
+
+Tests
+-----
+
+Run `php tests/client.php` to exercise the client with synthetic responses
+and a local cURL mock.

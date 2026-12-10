@@ -60,7 +60,7 @@ class DriveStationClient extends Client
     {
 
         $path = $this->accessType($type, $path);
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'Files',
             'entry.cgi',
@@ -91,7 +91,7 @@ class DriveStationClient extends Client
 
     ): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'TeamFolders',
             'entry.cgi',
@@ -127,7 +127,7 @@ class DriveStationClient extends Client
     ): array
     {
         $path = self::MY;
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'Files',
             'entry.cgi',
@@ -168,7 +168,7 @@ class DriveStationClient extends Client
     {
         $path = $this->accessType($type, $path);
 
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'Files',
             'entry.cgi',
@@ -192,12 +192,12 @@ class DriveStationClient extends Client
      * @param string $name The name of the new folder.
      * @param string $kind Default 'folder'.
      * @param string $conflict Default 'autorename'
-     * @return array|bool|mixed
+     * @return array|true
      * @throws SynologyException
      */
     public function createFolder(
-        string $type = 'private',
-        ?string $path = null,
+        string $type,
+        ?string $path,
         string $name,
         $kind = 'folder',
         $conflict = 'autorename'
@@ -225,9 +225,19 @@ class DriveStationClient extends Client
         );
     }
 
+    /**
+     * Delete a folder in the selected Drive.
+     *
+     * @param string $type
+     * @param string|null $path
+     * @param string $name
+     * @param string $permanent
+     * @return array|true
+     * @throws SynologyException
+     */
     public function deleteFolder(
-        string $type = 'private',
-        ?string $path = null,
+        string $type,
+        ?string $path,
         string $name,
         $permanent = 'false'
     )
@@ -241,7 +251,6 @@ class DriveStationClient extends Client
             throw new InvalidArgumentException("Empty type provided: $name");
         }
 
-        print_r($list).PHP_EOL;
         return $this->request(
             self::API_SERVICE_NAME,
             'Files',
@@ -257,16 +266,17 @@ class DriveStationClient extends Client
     }
 
     /**
-     * CreateShare a file
+     * Create a sharing link
      *
-     * @param string $path (comma separated)
+     * @param string $type
+     * @param string|null $path
      * @param string $name
      * @return array
      * @throws SynologyException
      */
     public function createShare(
-        string $type = 'private',
-        ?string $path = null,
+        string $type,
+        ?string $path,
         string $name,
         ): array
     {
@@ -280,7 +290,7 @@ class DriveStationClient extends Client
             throw new InvalidArgumentException("Empty type provided: $name");
         }
 
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'Sharing',
             'entry.cgi',
@@ -316,7 +326,7 @@ class DriveStationClient extends Client
         $additional = false
     ): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -337,7 +347,8 @@ class DriveStationClient extends Client
      *
      * @param $file
      * @param $filename
-     * @return mixed
+     * @param string $path
+     * @return array|true
      * @throws SynologyException
      */
     public function uploadFile($file, $filename, $path = '/home')
@@ -384,7 +395,7 @@ class DriveStationClient extends Client
         $additional = false
     ): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -407,10 +418,10 @@ class DriveStationClient extends Client
      *
      * @param string $path (comma separated)
      * @param string $mode
-     * @return array
+     * @return string The downloaded file or archive bytes.
      * @throws SynologyException
      */
-    public function download($path, $mode = 'open'): array
+    public function download($path, $mode = 'open'): string
     {
         return $this->request(
             self::API_SERVICE_NAME,
@@ -425,7 +436,7 @@ class DriveStationClient extends Client
     }
 
     /**
-     * Download a file
+     * Rename a file
      *
      * @param string $path (comma separated)
      * @param string $name
@@ -434,7 +445,7 @@ class DriveStationClient extends Client
      */
     public function rename(string $path, string $name): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -454,7 +465,7 @@ class DriveStationClient extends Client
      */
     public function shareList(): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'Sharing',
             'entry.cgi',
@@ -470,7 +481,7 @@ class DriveStationClient extends Client
      * Delete file from a given path
      *
      * @param string $path like '/home'
-     * @return mixed
+     * @return array|true
      * @throws SynologyException
      */
     public function delete($path)

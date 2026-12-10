@@ -2,7 +2,7 @@
     "name": "kazio73/synology-api-client",
     "description": "Synology API client",
     "homepage": "https://github.com/Kazio73/synology-api-client",
-    "version": "0.3.8",
+    "version": "0.4.0",
     "keywords" : [
         "synology",
         "nas"

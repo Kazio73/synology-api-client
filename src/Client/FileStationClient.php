@@ -41,15 +41,13 @@ class FileStationClient extends Client
     }
 
     /**
-     * Return Information about VideoStation
-     * - is_manager
-     * - version
-     * - version_string
+     * Return the File Station information provided by DSM.
+     * @return array
      * @throws SynologyException
      */
     public function getInfo(): array
     {
-        return $this->request(self::API_SERVICE_NAME, 'Info', 'FileStation/info.cgi', 'getinfo');
+        return $this->requestArray(self::API_SERVICE_NAME, 'Info', 'FileStation/info.cgi', 'getinfo');
     }
 
     /**
@@ -73,7 +71,7 @@ class FileStationClient extends Client
         $additional = false
     ): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -107,10 +105,10 @@ class FileStationClient extends Client
                 $path = 'FileStation/file_sharing.cgi';
                 break;
             default:
-                throw new SynologyException('Unknow "' . $type . '" object');
+                throw new SynologyException('Unknown File Station object type');
         }
 
-        return $this->request(self::API_SERVICE_NAME, $type, $path, 'getinfo', ['id' => $id]);
+        return $this->requestArray(self::API_SERVICE_NAME, $type, $path, 'getinfo', ['id' => $id]);
     }
 
     /**
@@ -124,7 +122,7 @@ class FileStationClient extends Client
      * @param string $pattern
      * @param string $filetype (all|file|dir)
      * @param bool $additional
-     * @return mixed
+     * @return array
      * @throws SynologyException
      */
     public function getList(
@@ -140,7 +138,7 @@ class FileStationClient extends Client
     {
         $path = $this->escapeParam($path);
 
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -163,7 +161,7 @@ class FileStationClient extends Client
      *
      * @param array $path
      * @param bool $additional
-     * @return mixed
+     * @return array
      * @throws SynologyException
      */
     public function getPathInfo(
@@ -171,9 +169,9 @@ class FileStationClient extends Client
         $additional = false
     )
     {
-        $path = $this->escapeParam($path);
+        $path = array_map([$this, 'escapeParam'], $path);
 
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -190,7 +188,8 @@ class FileStationClient extends Client
      *
      * @param $file
      * @param $filename
-     * @return mixed
+     * @param string $path
+     * @return array|true
      * @throws SynologyException
      */
     public function uploadFile($file, $filename, $path = '/home')
@@ -237,7 +236,7 @@ class FileStationClient extends Client
         $additional = false
     ): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -260,10 +259,10 @@ class FileStationClient extends Client
      *
      * @param string $path (comma separated)
      * @param string $mode
-     * @return array
+     * @return string The downloaded file or archive bytes.
      * @throws SynologyException
      */
-    public function download($path, $mode = 'open'): array
+    public function download($path, $mode = 'open'): string
     {
         return $this->request(
             self::API_SERVICE_NAME,
@@ -278,7 +277,7 @@ class FileStationClient extends Client
     }
 
     /**
-     * Download a file
+     * Rename a file
      *
      * @param string $path (comma separated)
      * @param string $name
@@ -287,7 +286,7 @@ class FileStationClient extends Client
      */
     public function rename(string $path, string $name): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'List',
             'entry.cgi',
@@ -307,7 +306,7 @@ class FileStationClient extends Client
      */
     public function shareList(): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'Sharing',
             'entry.cgi',
@@ -330,7 +329,7 @@ class FileStationClient extends Client
      */
     public function shareCreate(string $path): array
     {
-        return $this->request(
+        return $this->requestArray(
             self::API_SERVICE_NAME,
             'Sharing',
             'entry.cgi',
@@ -350,7 +349,7 @@ class FileStationClient extends Client
      * Delete file from a given path
      *
      * @param string $path like '/home'
-     * @return mixed
+     * @return array|true
      * @throws SynologyException
      */
     public function delete($path)
@@ -372,7 +371,7 @@ class FileStationClient extends Client
      * @param string $name
      * @param bool $force_parent
      * @param bool $additional
-     * @return mixed
+     * @return array|true
      * @throws SynologyException
      */
     public function createFolder(

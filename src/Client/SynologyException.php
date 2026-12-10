@@ -9,6 +9,9 @@ use Exception;
  */
 class SynologyException extends Exception
 {
+    /**
+     * Create an exception with a local message and an optional Synology API code.
+     */
     public function __construct($message = null, $code = null)
     {
         if (empty($message)) {
@@ -59,10 +62,10 @@ class SynologyException extends Exception
                     $message = 'Cannot overwrite or skip the existing file because no overwrite parameter is given';
                     break;
                 default:
-                    $message = 'Unknown';
+                    $message = 'Unknown Synology API error';
                     break;
             }
         }
-        parent::__construct($message, $code);
+        parent::__construct($message, $code ?? 0);
     }
 }
