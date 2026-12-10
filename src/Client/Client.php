@@ -29,7 +29,7 @@ abstract class Client
 
     private $_sid;
 
-    private $_sessionName = 'default';
+    private $_sessionName = 'FileStation';
 
     private $_address = '';
 
@@ -58,6 +58,19 @@ abstract class Client
         403 => 'Wrong password',
         404 => 'Permission denied',
         408 => 'No such file or directory'
+    ];
+
+    private const AUTH_ERROR_MESSAGES = [
+        400 => 'No such account or incorrect password',
+        401 => 'Account disabled',
+        402 => 'Permission denied',
+        403 => 'Two-step verification code required',
+        404 => 'Failed to authenticate two-step verification code',
+        406 => 'Two-step verification is enforced',
+        407 => 'Source IP address is blocked',
+        408 => 'Expired password cannot be changed',
+        409 => 'Password has expired',
+        410 => 'Password must be changed',
     ];
 
     /**
@@ -107,104 +120,149 @@ abstract class Client
     }
 
     /**
-     * Process a request
+     * Process a request and return its data, a success flag or downloaded bytes.
      *
+     * @param string $service
      * @param string $api
      * @param string $path
      * @param string $method
      * @param array $params
-     * @param int $version
+     * @param int|null $version
      * @param string $httpMethod
-     * @return mixed
-     *
+     * @param string|null $file
+     * @return array|true|string
      * @throws SynologyException
      */
-    protected function request($service, $api, $path, $method, array $params = array(), $version = null, $httpMethod = 'get', $file = null)
+    protected function request($service, $api, $path, $method, #[\SensitiveParameter] array $params = array(), $version = null, $httpMethod = 'get', $file = null)
     {
-
-        if (!is_array($params)) {
-            $params = array(
-                $params,
-            );
-        }
-
-
-        if ($this->isConnected()) {
+        $isAuthRequest = $service === 'API' && $api === 'Auth';
+        if ($this->isConnected() && !($isAuthRequest && $method === 'login')) {
             $params['_sid'] = $this->getSessionId();
         }
 
         $params['api'] = $this->_namespace . '.' . $service . '.' . $api;
         $params['version'] = ((int)$version > 0) ? (int)$version : $this->_version;
         $params['method'] = $method;
-        if ($file) {
-            $files[$params['filename']] = file_get_contents($file);
-        }
 
+        $options = [
+            CURLOPT_HEADER => 0,
+            CURLOPT_RETURNTRANSFER => 1,
+            CURLOPT_CONNECTTIMEOUT_MS => self::CONNECT_TIMEOUT,
+            CURLOPT_TIMEOUT_MS => self::REQUEST_TIMEOUT,
+            CURLOPT_SSL_VERIFYHOST => $this->_verifySSL,
+            CURLOPT_SSL_VERIFYPEER => $this->_verifySSL,
+        ];
 
-        // create a new cURL resource
-        $ch = curl_init();
-
+        $apiName = $params['api'];
         if ($httpMethod !== 'post') {
-            $url = $this->getBaseUrl() . $path . '?' . http_build_query($params);
-            $this->log($url, 'Requested Url');
-            curl_setopt($ch, CURLOPT_URL, $url);
-            curl_setopt($ch, CURLOPT_HEADER, 0);
+            $options[CURLOPT_URL] = $this->getBaseUrl() . $path . '?' . http_build_query($params);
         } else {
-            $getParam = [
-                'api' => 'SYNO.FileStation.Upload',
-                'method' => $params['method'],
-                'version' => $params['version'],
-                '_sid' => $params['_sid']
-            ];
-            $url = $this->getBaseUrl() . $path . '?' . http_build_query($getParam);
-
-            unset($params['method'], $params['api'], $params['version'], $params['_sid']);
-            $params['size'] = filesize($file);
-            $boundary = uniqid();
-            $delimiter = '--' . $boundary;
-            $postData = $this->builddataFiles($boundary, $params, $files);
-            // set the url, number of POST vars, POST data
-            curl_setopt($ch, CURLOPT_URL, $url);
-            curl_setopt($ch, CURLOPT_POST, 1);
-            curl_setopt($ch, CURLOPT_POSTFIELDS, $postData);
-            curl_setopt($ch, CURLOPT_HTTPHEADER, [
-                "Content-Type: multipart/form-data; boundary=" . $delimiter,
-                "Content-Length: " . strlen($postData),
-            ]);
-            curl_setopt($ch, CURLOPT_HEADER, 0);
-            // By Kazio
-            curl_setopt($ch, CURLOPT_COOKIE, 'sid=' . $this->_sid);
-        }
-
-        // set URL and other appropriate options
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, 1);
-        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT_MS, self::CONNECT_TIMEOUT);
-        curl_setopt($ch, CURLOPT_TIMEOUT_MS, self::REQUEST_TIMEOUT);
-
-        // Verify SSL or not
-        curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, $this->_verifySSL);
-        curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, $this->_verifySSL);
-
-        // grab URL and pass it to the browser
-        $result = curl_exec($ch);
-        $info = curl_getinfo($ch);
-        curl_close($ch);
-
-        $this->log($info['http_code'], 'Response code');
-        if (200 === $info['http_code']) {
-            if (preg_match('#(plain|text|json)#', $info['content_type'])) {
-                return $this->parseRequest($result);
+            $sid = $this->getSessionId();
+            try {
+                $contents = $file ? @file_get_contents($file) : false;
+            } catch (\TypeError | \ValueError) {
+                $contents = false;
+            }
+            if ($contents === false) {
+                throw new SynologyException('Unable to read the file for upload');
             }
 
-            return $result;
+            $apiName = 'SYNO.FileStation.Upload';
+            $getParam = [
+                'api' => $apiName,
+                'method' => $params['method'],
+                'version' => $params['version'],
+                '_sid' => $sid,
+            ];
+            $options[CURLOPT_URL] = $this->getBaseUrl() . $path . '?' . http_build_query($getParam);
+
+            unset($params['method'], $params['api'], $params['version'], $params['_sid']);
+            $params['size'] = strlen($contents);
+            $boundary = uniqid();
+            $delimiter = '--' . $boundary;
+            $postData = $this->buildDataFiles($boundary, $params, [$params['filename'] => $contents]);
+            $options[CURLOPT_POST] = 1;
+            $options[CURLOPT_POSTFIELDS] = $postData;
+            $options[CURLOPT_HTTPHEADER] = [
+                "Content-Type: multipart/form-data; boundary=" . $delimiter,
+                "Content-Length: " . strlen($postData),
+            ];
+            $options[CURLOPT_COOKIE] = 'sid=' . $sid;
         }
 
-        if ($info['total_time'] >= (self::REQUEST_TIMEOUT / 1000)) {
-            throw new SynologyException('Connection Timeout');
+        $isDownload = $method === 'download';
+        $isAttachment = false;
+        if ($isDownload) {
+            $options[CURLOPT_HEADERFUNCTION] = static function ($handle, string $header) use (&$isAttachment): int {
+                if (str_starts_with($header, 'HTTP/')) {
+                    $isAttachment = false;
+                } elseif (preg_match('/^Content-Disposition:\s*attachment\b/i', $header)) {
+                    $isAttachment = true;
+                }
+
+                return strlen($header);
+            };
         }
 
-        $this->log($result, 'Result');
-        throw new SynologyException('Connection Error');
+        $this->log($apiName, 'Requested API');
+        $this->log($method, 'Method');
+
+        $ch = curl_init();
+        if ($ch === false) {
+            throw new SynologyException('Unable to initialize the connection');
+        }
+
+        try {
+            if (!curl_setopt_array($ch, $options)) {
+                throw new SynologyException('Unable to configure the connection');
+            }
+            $result = curl_exec($ch);
+            $error = curl_errno($ch);
+            $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        } catch (\ValueError) {
+            throw new SynologyException('Unable to configure the connection');
+        } finally {
+            unset($ch);
+        }
+
+        $this->log($status, 'Response code');
+        if ($error === CURLE_OPERATION_TIMEDOUT) {
+            throw new SynologyException('Connection timeout');
+        }
+        if ($result === false || $error !== CURLE_OK) {
+            throw new SynologyException('Connection error');
+        }
+
+        // An attachment can contain JSON that resembles an API error.
+        $data = null;
+        if (!$isDownload || ((!$isAttachment || $status !== 200) && str_starts_with(ltrim($result), '{'))) {
+            $data = json_decode($result, true);
+            if (($data['success'] ?? null) === false) {
+                $this->parseRequest($data, $isAuthRequest);
+            }
+        }
+
+        if ($status !== 200) {
+            throw new SynologyException('Unexpected HTTP status: ' . $status);
+        }
+
+        return $isDownload ? $result : $this->parseRequest($data, $isAuthRequest);
+    }
+
+    /**
+     * Request data for an operation that requires an array payload.
+     *
+     * @return array
+     * @throws SynologyException
+     */
+    protected function requestArray($service, $api, $path, $method, #[\SensitiveParameter] array $params = array(), $version = null): array
+    {
+        $data = $this->request($service, $api, $path, $method, $params, $version);
+        if (!is_array($data)) {
+            throw new SynologyException('Missing data in the Synology response');
+        }
+
+        return $data;
     }
 
     /**
@@ -242,35 +300,42 @@ abstract class Client
     }
 
     /**
-     * @param $json
+     * Validate the decoded API response and unwrap its payload.
      *
-     * @return array|bool
+     * @return array|true
      * @throws SynologyException
      */
-    private function parseRequest($json)
+    private function parseRequest(#[\SensitiveParameter] mixed $data, bool $isAuthRequest): array|true
     {
-        try {
-            if (($data = json_decode(trim($json), true)) !== null) {
-                if ($data['success'] === true) {
-                    return $data['data'] ?? true;
-                }
-                if (array_key_exists($data['error']['code'], self::$_errorCodes)) {
-                    // Pass both the error message and the error code to the exception
-                    throw new SynologyException(self::$_errorCodes[$data['error']['code']], $data['error']['code']);
-                }
-                // Throw the exception with an unknown error message and the actual error code
-                throw new SynologyException(null, $data['error']['code']);
-            }
-        } catch (SynologyException $e) {
-            // Handle the exception and return an array with the error code and message
-            return [
-                'success' => 'false',
-                'error_code' => $e->getCode(),
-                'error_message' => $e->getMessage()
-            ];
+        if (!is_array($data) || !is_bool($data['success'] ?? null)) {
+            throw new SynologyException('Invalid Synology response');
         }
 
-        return $json;
+        if (!$data['success']) {
+            $code = $data['error']['code'] ?? null;
+            if (is_string($code) && (string)(int)$code === $code) {
+                $code = (int)$code;
+            }
+            if (!is_int($code)) {
+                throw new SynologyException('Missing or invalid error code in the Synology response');
+            }
+
+            $message = $isAuthRequest && $code >= 400
+                ? (self::AUTH_ERROR_MESSAGES[$code] ?? 'Unknown Synology API error')
+                : (self::$_errorCodes[$code] ?? null);
+            throw new SynologyException($message, $code);
+        }
+
+        if (isset($data['error'])) {
+            throw new SynologyException('Invalid Synology response');
+        }
+
+        $payload = $data['data'] ?? true;
+        if ($payload !== true && !is_array($payload)) {
+            throw new SynologyException('Invalid data in the Synology response');
+        }
+
+        return $payload;
     }
 
     /**
@@ -329,7 +394,7 @@ abstract class Client
      */
     public function getAvailableApi(): array
     {
-        return $this->request('API', 'Info', 'query.cgi', 'query', array('query' => 'all'));
+        return $this->requestArray('API', 'Info', 'query.cgi', 'query', array('query' => 'all'));
     }
 
     /**
@@ -337,44 +402,45 @@ abstract class Client
      *
      * @param string $username
      * @param string $password
-     * @param string $sessionName
-     * @return Client
+     * @param string|null $sessionName Defaults to the current session name, initially FileStation.
+     * @return Client The connected client.
      * @throws SynologyException
      */
-    public function connect($username, $password, $sessionName = null): Client
+    public function connect(#[\SensitiveParameter] $username, #[\SensitiveParameter] $password, #[\SensitiveParameter] $sessionName = null): Client
     {
-        if (!empty($sessionName)) {
-            $this->_sessionName = $sessionName;
-        }
-
-        $this->log($this->_sessionName, 'Connect Session');
-        $this->log($username, 'User');
-
+        $sessionName = empty($sessionName) ? $this->_sessionName : $sessionName;
         $options = array(
             'account' => $username,
             'passwd' => $password,
-            'session' => 'FileStation',
+            'session' => $sessionName,
             'format' => 'sid'
         );
         $data = $this->request('API', 'Auth', 'auth.cgi', 'login', $options, 3);
 
-        // save session name id
-        $this->_sid = $data['sid'];
+        $sid = is_array($data) ? ($data['sid'] ?? null) : null;
+        if (!is_string($sid) || $sid === '' || preg_match('/[\s\x00-\x1f\x7f]/', $sid)) {
+            throw new SynologyException('Missing or invalid session ID in the Synology login response');
+        }
+
+        $this->_sid = $sid;
+        $this->_sessionName = $sessionName;
 
         return $this;
     }
 
     /**
-     * Logout from Synology
+     * Logout from Synology and clear the session after a successful response.
      *
-     * @return Client
+     * @return Client The same client, also when no session is open.
      * @throws SynologyException
      */
     public function disconnect(): Client
     {
-        $this->log($this->_sessionName, 'Disconnect Session');
+        if (!$this->isConnected()) {
+            return $this;
+        }
+
         $this->request('API', 'Auth', 'auth.cgi', 'logout', array(
-            '_sid' => $this->_sid,
             'session' => $this->_sessionName
         ));
         $this->_sid = null;
@@ -390,7 +456,7 @@ abstract class Client
      */
     public function getSessionId(): string
     {
-        if ($this->_sid) {
+        if ($this->_sid !== null) {
             return $this->_sid;
         }
 
@@ -418,12 +484,16 @@ abstract class Client
     }
 
     /**
-     * @throws SynologyException
+     * Attempt logout during cleanup. Explicit disconnect() reports logout errors.
      */
     public function __destruct()
     {
         if ($this->_sid !== null) {
-            $this->disconnect();
+            try {
+                $this->disconnect();
+            } catch (SynologyException) {
+                // Cleanup can run after an explicit logout has already failed.
+            }
         }
     }
 }

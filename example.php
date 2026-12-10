@@ -1,21 +1,22 @@
 <?php
 
 /**
- * This file is an example on how to use FileStationClient
+ * This file is an example of how to use DriveStationClient.
  */
 require 'vendor/autoload.php';
 
-use Synology\Api\Client\FileStationClient;
-use Synology\Api\Client\SynologyDriveClient;
-use Synology\Api\Client\SynologyException;
+use Kazio73\SynologyApiClient\Client\DriveStationClient;
+use Kazio73\SynologyApiClient\Client\SynologyException;
 
-// Basic usage
-$synology = new SynologyDriveClient('', '', '', 1);
+$synology = new DriveStationClient('nas.example.test', 5001, 'https', 1, true);
+
+// Replace these placeholders with credentials supplied by the calling application.
+$username = 'example-user';
+$password = 'example-password';
 try {
-    $synology->connect('', '');
+    $synology->connect($username, $password);
+    print_r($synology->getDir('private', '/Projects'));
+    $synology->disconnect();
 } catch (SynologyException $e) {
-    echo $e->getMessage();
+    fprintf(STDERR, 'Synology error %d: %s%s', $e->getCode(), $e->getMessage(), PHP_EOL);
 }
-$synology->activateDebug();
-
-//print_r($synology->getAvailableApi());

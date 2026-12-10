@@ -22,7 +22,14 @@ trait FilterData
         return false;
     }
 
-    public function accessType(string $type, string $path) :string
+    /**
+     * Resolve a path relative to the selected Drive root.
+     *
+     * @param string $type
+     * @param string|null $path
+     * @return string
+     */
+    public function accessType(string $type, ?string $path) :string
     {
         if ($type === 'private') {
             $path = self::MY.$path;
