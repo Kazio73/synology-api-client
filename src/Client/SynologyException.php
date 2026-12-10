@@ -9,10 +9,24 @@ use Exception;
  */
 class SynologyException extends Exception
 {
+    public const CATEGORY_CLIENT = 'client';
+    public const CATEGORY_API = 'api';
+    public const CATEGORY_TLS_VERIFICATION = 'tls_verification';
+    public const CATEGORY_TIMEOUT = 'timeout';
+    public const CATEGORY_TRANSPORT = 'transport';
+    public const CATEGORY_HTTP_STATUS = 'http_status';
+    public const CATEGORY_INVALID_RESPONSE = 'invalid_response';
+
     /**
-     * Create an exception with a local message and an optional Synology API code.
+     * Create an exception with a local message, an optional DSM code and safe diagnostics.
      */
-    public function __construct($message = null, $code = null)
+    public function __construct(
+        $message = null,
+        $code = null,
+        private string $category = self::CATEGORY_CLIENT,
+        private ?int $curlErrno = null,
+        private ?int $httpStatus = null
+    )
     {
         if (empty($message)) {
             switch ($code) {
@@ -67,5 +81,29 @@ class SynologyException extends Exception
             }
         }
         parent::__construct($message, $code ?? 0);
+    }
+
+    /**
+     * Return a CATEGORY_* value identifying the failure.
+     */
+    public function getCategory(): string
+    {
+        return $this->category;
+    }
+
+    /**
+     * Return the cURL error number, or null if cURL supplied no error number.
+     */
+    public function getCurlErrno(): ?int
+    {
+        return $this->curlErrno;
+    }
+
+    /**
+     * Return the HTTP status, or null when no HTTP response was received.
+     */
+    public function getHttpStatus(): ?int
+    {
+        return $this->httpStatus;
     }
 }
