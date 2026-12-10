@@ -45,6 +45,10 @@ namespace Kazio73\SynologyApiClient\Client {
     {
         parse_str(parse_url($handle->options[CURLOPT_URL], PHP_URL_QUERY), $params);
         $params['_mock_path'] = parse_url($handle->options[CURLOPT_URL], PHP_URL_PATH);
+        $params['_mock_tls'] = [
+            $handle->options[CURLOPT_SSL_VERIFYHOST],
+            $handle->options[CURLOPT_SSL_VERIFYPEER],
+        ];
         CurlMock::$requests[] = $params;
         $handle->response = array_shift(CurlMock::$responses) ?? throw new \RuntimeException('Unexpected cURL request');
         foreach ($handle->response[3] ?? [] as $header) {
@@ -128,7 +132,48 @@ namespace {
         }
     }
 
+    function checkDiagnostics(SynologyException $exception, string $category, ?int $curlErrno, ?int $httpStatus): void
+    {
+        $diagnostics = [$exception->getCategory(), $exception->getCurlErrno(), $exception->getHttpStatus()];
+        check($diagnostics === [$category, $curlErrno, $httpStatus], 'Unexpected exception diagnostics');
+        verifyNoSecrets($exception->getMessage() . (string)$exception . json_encode($diagnostics));
+    }
+
     $tests = [
+        'TLS verifies hostname and peer for true and legacy 2' => static function (): void {
+            CurlMock::$responses = array_fill(0, 3, ['{"success":true,"data":{}}']);
+            (new DriveStationClient('nas.example.test', 5001, 'https', verifySSL: true))->getAvailableApi();
+            (new FileStationClient('nas.example.test', 5001, 'https', verifySSL: 2))->getAvailableApi();
+            (new FileStationClient('nas.example.test'))->getAvailableApi();
+            check(array_column(CurlMock::$requests, '_mock_tls') === [[2, true], [2, true], [0, false]], 'Unexpected TLS verification options');
+        },
+        'certificate verification failure keeps numeric diagnostics and never retries' => static function (): void {
+            $client = new DriveStationClient('nas.example.test', 5001, 'https', verifySSL: true);
+            CurlMock::$responses = [[false, 0, 60]];
+            $exception = expectSynologyException(
+                fn () => $client->connect(ACCOUNT, PASSWORD, deviceName: DEVICE_NAME, deviceId: DEVICE_ID),
+                0,
+                'TLS certificate verification failed'
+            );
+            checkDiagnostics($exception, SynologyException::CATEGORY_TLS_VERIFICATION, 60, null);
+            check(count(CurlMock::$requests) === 1 && CurlMock::$requests[0]['_mock_tls'] === [2, true], 'Certificate failure must not retry or relax verification');
+        },
+        'custom request without HTTP does not report an invented status' => static function (): void {
+            $client = new class ('nas.example.test') extends DriveStationClient {
+                protected function request($service, $api, $path, $method, #[\SensitiveParameter] array $params = array(), $version = null, $httpMethod = 'get', $file = null)
+                {
+                    if ($method === 'login') {
+                        return true;
+                    }
+
+                    return parent::request($service, $api, $path, $method, $params, $version, $httpMethod, $file);
+                }
+            };
+            CurlMock::$responses = [['{"success":true,"data":{}}']];
+            check($client->getAvailableApi() === [], 'Expected the first request to use cURL');
+            $error = expectSynologyException(fn () => $client->connect(ACCOUNT, PASSWORD), 0, 'invalid session ID');
+            checkDiagnostics($error, SynologyException::CATEGORY_INVALID_RESPONSE, null, null);
+        },
         'login and logout use the same default session name' => static function (Client $client): void {
             CurlMock::$responses = [[LOGIN_RESPONSE], [SUCCESS_RESPONSE]];
             check($client->connect(ACCOUNT, PASSWORD) === $client, 'Login must return the client');
@@ -200,6 +245,8 @@ namespace {
             check(!isset($reuse['otp_code']) && !isset($reuse['enable_device_token']), 'Reuse must not enroll a new device');
             check($reuse['version'] === '6' && $reuse['_mock_path'] === '/webapi/entry.cgi', 'Expected Auth v6 for device reuse');
             check(str_contains($debug, 'SYNO.API.Auth'), 'Expected diagnostic metadata');
+            checkDiagnostics($error, SynologyException::CATEGORY_API, null, 200);
+            checkDiagnostics($reuseError, SynologyException::CATEGORY_API, null, 200);
             verifyNoSecrets($debug . $error . $reuseError);
         },
         'enrollment with no device ID still establishes the validated session' => static function (Client $client): void {
@@ -273,7 +320,8 @@ namespace {
             check($fileStation->getShares() === ['shares' => []], 'Expected unwrapped File Station data');
             expectSynologyException(fn () => $client->getAvailableApi(), 0, 'Missing data');
             expectSynologyException(fn () => $fileStation->getList(), 0, 'Invalid data');
-            expectSynologyException(fn () => $fileStation->getShares(), 404, 'Permission denied');
+            $error = expectSynologyException(fn () => $fileStation->getShares(), 404, 'Permission denied');
+            checkDiagnostics($error, SynologyException::CATEGORY_API, null, 200);
         },
         'a mutation returns true and a download returns file bytes' => static function (Client $client): void {
             $fileStation = new FileStationClient('nas.example.test');
@@ -346,17 +394,24 @@ namespace {
         'JSON scalar' => [['true'], 0, 'Invalid Synology response'],
         'invalid JSON' => [['{"success":'], 0, 'Invalid Synology response'],
         'empty API response' => [[''], 0, 'Invalid Synology response'],
-        'cURL failure' => [[false, 0, 7], 0, 'Connection error'],
-        'cURL timeout' => [[false, 0, CURLE_OPERATION_TIMEDOUT], 0, 'Connection timeout'],
-        'unexpected HTTP response' => [['upstream error', 502], 0, 'HTTP status: 502'],
+        'cURL failure' => [[false, 0, 7], 0, 'Connection error', SynologyException::CATEGORY_TRANSPORT, 7],
+        'cURL timeout after HTTP headers' => [[false, 200, CURLE_OPERATION_TIMEDOUT], 0, 'Connection timeout', SynologyException::CATEGORY_TIMEOUT, CURLE_OPERATION_TIMEDOUT],
+        'unexpected HTTP response' => [['upstream error', 502], 0, 'HTTP status: 502', SynologyException::CATEGORY_HTTP_STATUS],
+        'HTTP 403 without DSM error code' => [[PASSWORD . OTP . SID . DEVICE_ID, 403], 0, 'HTTP status: 403', SynologyException::CATEGORY_HTTP_STATUS],
+        'missing HTTP status' => [['', 0], 0, 'HTTP status: 0', SynologyException::CATEGORY_HTTP_STATUS],
+        'HTTP 404 without DSM error code' => [['not found', 404], 0, 'HTTP status: 404', SynologyException::CATEGORY_HTTP_STATUS],
         'API code on an HTTP error' => [['{"success":false,"error":{"code":404}}', 403], 404, 'two-step verification code'],
     ];
 
-    foreach ($loginFailures as $name => [$response, $code, $message]) {
-        $tests[$name] = static function (Client $client) use ($response, $code, $message): void {
+    foreach ($loginFailures as $name => $case) {
+        [$response, $code, $message] = $case;
+        $category = $case[3] ?? ($code === 0 ? SynologyException::CATEGORY_INVALID_RESPONSE : SynologyException::CATEGORY_API);
+        $curlErrno = $case[4] ?? null;
+        $httpStatus = ($response[1] ?? 200) ?: null;
+        $tests[$name] = static function (Client $client) use ($response, $code, $message, $category, $curlErrno, $httpStatus): void {
             CurlMock::$responses = [$response];
             $e = expectSynologyException(fn () => $client->connect(ACCOUNT, PASSWORD), $code, $message);
-            verifyNoSecrets((string)$e);
+            checkDiagnostics($e, $category, $curlErrno, $httpStatus);
             check(!$client->isConnected(), 'Failed login established a session');
             expectSynologyException(fn () => $client->getSessionId(), 0, 'Missing session');
         };

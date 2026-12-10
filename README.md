@@ -34,14 +34,16 @@ This PHP library uses the Synology File Station and Synology Drive APIs.
 Requirements
 ------------
 
-Version 0.4.0 requires PHP 8.2 or newer and the cURL and JSON extensions.
+Version 0.4.1 requires PHP 8.2 or newer and the cURL and JSON extensions.
 Load Composer's autoloader before using either client.
 
 Both clients accept the NAS hostname or IP address, port, protocol, default API
 version and whether to verify TLS certificates. Pass the address without a
 scheme or path. The default settings are HTTP, port 80, API version 1 and TLS
 verification disabled. For HTTPS, pass the HTTPS port and enable certificate
-verification explicitly, as in the examples below.
+verification explicitly, as in the examples below. Pass `verifySSL: true`
+to verify both the server hostname and its certificate chain using the configured
+CA store. The legacy value `2` also enables both checks.
 
 Connecting and disconnecting
 -----------------------------
@@ -132,6 +134,41 @@ returns the Synology error code when available, or `0` for errors without an
 API code. `getMessage()` returns a locally defined message. As of 0.4.0,
 replace checks for an `error_code` or `error_message` result with exception
 handling.
+
+Use these methods to distinguish failures without parsing exception messages.
+
+| Method | Result |
+| --- | --- |
+| `getCategory()` | One of the `SynologyException::CATEGORY_*` constants listed below. |
+| `getCurlErrno()` | The cURL error number, or `null` if cURL supplied no error number. |
+| `getHttpStatus()` | The HTTP status received, or `null` if no status was available. This can be `200` for DSM API errors and invalid responses. |
+
+- `CATEGORY_TLS_VERIFICATION` identifies certificate verification failure (cURL error `60`).
+- `CATEGORY_TIMEOUT` identifies a cURL timeout.
+- `CATEGORY_TRANSPORT` identifies other cURL or connection setup failures.
+- `CATEGORY_HTTP_STATUS` identifies a missing or unexpected HTTP status without a DSM API error.
+- `CATEGORY_INVALID_RESPONSE` identifies a malformed or incomplete API response.
+- `CATEGORY_API` identifies a DSM API error. Read its numeric code with `getCode()`.
+- `CATEGORY_CLIENT` identifies local client errors, such as a missing session or invalid login options.
+
+An HTTP 403 or 404 without a DSM API error has category `CATEGORY_HTTP_STATUS`
+and `getCode()` returns `0`. If a response includes a DSM error, its code and the
+HTTP status are available independently.
+
+```php
+use Kazio73\SynologyApiClient\Client\SynologyException;
+
+try {
+    $synology->connect($username, $password);
+} catch (SynologyException $e) {
+    if ($e->getCategory() === SynologyException::CATEGORY_TLS_VERIFICATION
+        && $e->getCurlErrno() === 60) {
+        echo 'DSM certificate verification failed.' . PHP_EOL;
+    } else {
+        throw $e;
+    }
+}
+```
 
 Debugging
 ---------

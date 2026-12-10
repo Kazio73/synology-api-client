@@ -45,7 +45,12 @@ abstract class Client
 
     private $_debug = false;
 
-    private $_verifySSL;
+    private bool $_verifySSL;
+
+    private ?int $_responseHttpStatus = null;
+
+    // CURLE_PEER_FAILED_VERIFICATION in libcurl.
+    private const CURL_PEER_VERIFICATION_ERROR = 60;
 
     public static $_errorCodes = [
         100 => 'Unknown error',
@@ -86,7 +91,7 @@ abstract class Client
      * @param int $port
      * @param string $protocol
      * @param int $version
-     * @param boolean $verifySSL
+     * @param bool|int $verifySSL Enable TLS verification with true or legacy value 2.
      */
     public function __construct(
         $serviceName,
@@ -101,7 +106,7 @@ abstract class Client
         $this->_serviceName = $serviceName;
         $this->_namespace = $namespace;
         $this->_address = $address;
-        $this->_verifySSL = $verifySSL;
+        $this->_verifySSL = (bool)$verifySSL;
         if ($port !== null && is_numeric($port)) {
             $this->_port = (int)$port;
         }
@@ -153,7 +158,7 @@ abstract class Client
             CURLOPT_RETURNTRANSFER => 1,
             CURLOPT_CONNECTTIMEOUT_MS => self::CONNECT_TIMEOUT,
             CURLOPT_TIMEOUT_MS => self::REQUEST_TIMEOUT,
-            CURLOPT_SSL_VERIFYHOST => $this->_verifySSL,
+            CURLOPT_SSL_VERIFYHOST => $this->_verifySSL ? 2 : 0,
             CURLOPT_SSL_VERIFYPEER => $this->_verifySSL,
         ];
 
@@ -213,28 +218,34 @@ abstract class Client
 
         $ch = curl_init();
         if ($ch === false) {
-            throw new SynologyException('Unable to initialize the connection');
+            throw new SynologyException('Unable to initialize the connection', category: SynologyException::CATEGORY_TRANSPORT);
         }
 
         try {
             if (!curl_setopt_array($ch, $options)) {
-                throw new SynologyException('Unable to configure the connection');
+                throw new SynologyException(
+                    'Unable to configure the connection',
+                    category: SynologyException::CATEGORY_TRANSPORT,
+                    curlErrno: curl_errno($ch) ?: null
+                );
             }
             $result = curl_exec($ch);
             $error = curl_errno($ch);
-            $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $status = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE) ?: null;
         } catch (\ValueError) {
-            throw new SynologyException('Unable to configure the connection');
+            throw new SynologyException('Unable to configure the connection', category: SynologyException::CATEGORY_TRANSPORT);
         } finally {
             unset($ch);
         }
 
-        $this->log($status, 'Response code');
-        if ($error === CURLE_OPERATION_TIMEDOUT) {
-            throw new SynologyException('Connection timeout');
-        }
+        $this->log($status ?? 0, 'Response code');
         if ($result === false || $error !== CURLE_OK) {
-            throw new SynologyException('Connection error');
+            [$message, $category] = match ($error) {
+                self::CURL_PEER_VERIFICATION_ERROR => ['TLS certificate verification failed', SynologyException::CATEGORY_TLS_VERIFICATION],
+                CURLE_OPERATION_TIMEDOUT => ['Connection timeout', SynologyException::CATEGORY_TIMEOUT],
+                default => ['Connection error', SynologyException::CATEGORY_TRANSPORT],
+            };
+            throw new SynologyException($message, category: $category, curlErrno: $error ?: null, httpStatus: $status);
         }
 
         // An attachment can contain JSON that resembles an API error.
@@ -242,15 +253,22 @@ abstract class Client
         if (!$isDownload || ((!$isAttachment || $status !== 200) && str_starts_with(ltrim($result), '{'))) {
             $data = json_decode($result, true);
             if (($data['success'] ?? null) === false) {
-                $this->parseRequest($data, $isAuthRequest);
+                $this->parseRequest($data, $isAuthRequest, $status);
             }
         }
 
         if ($status !== 200) {
-            throw new SynologyException('Unexpected HTTP status: ' . $status);
+            throw new SynologyException(
+                'Unexpected HTTP status: ' . ($status ?? 0),
+                category: SynologyException::CATEGORY_HTTP_STATUS,
+                httpStatus: $status
+            );
         }
 
-        return $isDownload ? $result : $this->parseRequest($data, $isAuthRequest);
+        $payload = $isDownload ? $result : $this->parseRequest($data, $isAuthRequest, $status);
+        $this->_responseHttpStatus = $status;
+
+        return $payload;
     }
 
     /**
@@ -261,9 +279,10 @@ abstract class Client
      */
     protected function requestArray($service, $api, $path, $method, #[\SensitiveParameter] array $params = array(), $version = null): array
     {
+        $this->_responseHttpStatus = null;
         $data = $this->request($service, $api, $path, $method, $params, $version);
         if (!is_array($data)) {
-            throw new SynologyException('Missing data in the Synology response');
+            throw new SynologyException('Missing data in the Synology response', category: SynologyException::CATEGORY_INVALID_RESPONSE, httpStatus: $this->_responseHttpStatus);
         }
 
         return $data;
@@ -309,10 +328,10 @@ abstract class Client
      * @return array|true
      * @throws SynologyException
      */
-    private function parseRequest(#[\SensitiveParameter] mixed $data, bool $isAuthRequest): array|true
+    private function parseRequest(#[\SensitiveParameter] mixed $data, bool $isAuthRequest, ?int $status): array|true
     {
         if (!is_array($data) || !is_bool($data['success'] ?? null)) {
-            throw new SynologyException('Invalid Synology response');
+            throw new SynologyException('Invalid Synology response', category: SynologyException::CATEGORY_INVALID_RESPONSE, httpStatus: $status);
         }
 
         if (!$data['success']) {
@@ -321,22 +340,22 @@ abstract class Client
                 $code = (int)$code;
             }
             if (!is_int($code)) {
-                throw new SynologyException('Missing or invalid error code in the Synology response');
+                throw new SynologyException('Missing or invalid error code in the Synology response', category: SynologyException::CATEGORY_INVALID_RESPONSE, httpStatus: $status);
             }
 
             $message = $isAuthRequest && $code >= 400
                 ? (self::AUTH_ERROR_MESSAGES[$code] ?? 'Unknown Synology API error')
                 : (self::$_errorCodes[$code] ?? null);
-            throw new SynologyException($message, $code);
+            throw new SynologyException($message, $code, SynologyException::CATEGORY_API, httpStatus: $status);
         }
 
         if (isset($data['error'])) {
-            throw new SynologyException('Invalid Synology response');
+            throw new SynologyException('Invalid Synology response', category: SynologyException::CATEGORY_INVALID_RESPONSE, httpStatus: $status);
         }
 
         $payload = $data['data'] ?? true;
         if ($payload !== true && !is_array($payload)) {
-            throw new SynologyException('Invalid data in the Synology response');
+            throw new SynologyException('Invalid data in the Synology response', category: SynologyException::CATEGORY_INVALID_RESPONSE, httpStatus: $status);
         }
 
         return $payload;
@@ -462,11 +481,12 @@ abstract class Client
 
         // The DSM guide documents trusted device parameters from Auth version 6.
         $usesModernAuth = $otpCode !== null || $deviceId !== null;
+        $this->_responseHttpStatus = null;
         $data = $this->request('API', 'Auth', $usesModernAuth ? 'entry.cgi' : 'auth.cgi', 'login', $options, $usesModernAuth ? 6 : 3);
 
         $sid = is_array($data) ? ($data['sid'] ?? null) : null;
         if (!is_string($sid) || $sid === '' || preg_match('/[\s\x00-\x1f\x7f]/', $sid)) {
-            throw new SynologyException('Missing or invalid session ID in the Synology login response');
+            throw new SynologyException('Missing or invalid session ID in the Synology login response', category: SynologyException::CATEGORY_INVALID_RESPONSE, httpStatus: $this->_responseHttpStatus);
         }
 
         $did = $enableDeviceToken ? ($data['did'] ?? null) : null;
@@ -474,7 +494,7 @@ abstract class Client
             $did = null;
         }
         if ($did !== null && (!is_string($did) || preg_match('/[\s\x00-\x1f\x7f]/', $did))) {
-            throw new SynologyException('Invalid device ID in the Synology login response');
+            throw new SynologyException('Invalid device ID in the Synology login response', category: SynologyException::CATEGORY_INVALID_RESPONSE, httpStatus: $this->_responseHttpStatus);
         }
 
         $this->_sid = $sid;
