@@ -60,6 +60,58 @@ with any open session.
 the ID as a string, or throws `SynologyException` if there is no session.
 Treat the ID as a credential.
 
+Two-factor authentication
+-------------------------
+
+Pass the current one-time password as a string to keep any leading zeroes.
+For a login, `SynologyException::getCode()` returns `403` when DSM requires
+OTP and `404` when DSM rejects the supplied OTP.
+
+```php
+// Example credentials and a synthetic OTP. Replace them with values at runtime.
+$synology->connect('example-user', 'example-password', otpCode: '012345');
+$synology->disconnect();
+```
+
+To register a trusted device, explicitly enable the device token during an
+OTP login and provide a device name. If DSM issues a `did`, read it with
+`getDeviceId()` before disconnecting. A successful login with no issued
+identifier returns `null` from that getter. Reuse an issued identifier with
+the same device name. DSM can then accept a login without a fresh OTP.
+
+```php
+$synology->connect(
+    'example-user',
+    'example-password',
+    otpCode: '012345',
+    enableDeviceToken: true,
+    deviceName: 'example-worker'
+);
+$did = $synology->getDeviceId();
+$synology->disconnect();
+
+if ($did !== null) {
+    // At a later login, use the identifier retrieved from secure application storage.
+    $synology->connect(
+        'example-user',
+        'example-password',
+        deviceName: 'example-worker',
+        deviceId: $did
+    );
+    $synology->disconnect();
+}
+```
+
+Use the HTTPS configuration with certificate verification shown below. An OTP
+is for one login. A `did` is a reusable credential that may let the application
+skip OTP, so protect it alongside the account credentials. The package keeps the
+active session ID and any newly issued device ID in memory only. Successful
+logout clears both values on the client. The application controls any longer
+retention of the device ID.
+
+OTP and trusted device requests use `SYNO.API.Auth` version 6. See the
+[DSM Login Web API Guide](https://kb.synology.com/en-uk/DG/DSM_Login_Web_API_Guide/3).
+
 Results and errors
 ------------------
 

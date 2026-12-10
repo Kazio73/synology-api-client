@@ -29,6 +29,10 @@ abstract class Client
 
     private $_sid;
 
+    private ?string $_deviceId = null;
+
+    private bool $_usesModernAuth = false;
+
     private $_sessionName = 'FileStation';
 
     private $_address = '';
@@ -403,11 +407,41 @@ abstract class Client
      * @param string $username
      * @param string $password
      * @param string|null $sessionName Defaults to the current session name, initially FileStation.
+     * @param string|null $otpCode A one-time code, including any leading zeroes.
+     * @param bool $enableDeviceToken Register a trusted device during an OTP login.
+     * @param string|null $deviceName The device name used to register or reuse a trusted device.
+     * @param string|null $deviceId The identifier returned when the trusted device was registered.
      * @return Client The connected client.
      * @throws SynologyException
      */
-    public function connect(#[\SensitiveParameter] $username, #[\SensitiveParameter] $password, #[\SensitiveParameter] $sessionName = null): Client
+    public function connect(
+        #[\SensitiveParameter] $username,
+        #[\SensitiveParameter] $password,
+        #[\SensitiveParameter] $sessionName = null,
+        #[\SensitiveParameter] ?string $otpCode = null,
+        bool $enableDeviceToken = false,
+        #[\SensitiveParameter] ?string $deviceName = null,
+        #[\SensitiveParameter] ?string $deviceId = null
+    ): Client
     {
+        if ($otpCode !== null && trim($otpCode) === '') {
+            throw new SynologyException('The one-time authentication code must not be empty');
+        }
+
+        if ($enableDeviceToken || $deviceId !== null) {
+            if ($deviceName === null || trim($deviceName) === '') {
+                throw new SynologyException('A trusted device name is required');
+            }
+            if ($enableDeviceToken && ($otpCode === null || $deviceId !== null)) {
+                throw new SynologyException('Registering a trusted device requires a one-time authentication code');
+            }
+            if ($deviceId !== null && ($otpCode !== null || trim($deviceId) === '')) {
+                throw new SynologyException('Reusing a trusted device requires its device ID without a one-time code');
+            }
+        } elseif ($deviceName !== null) {
+            throw new SynologyException('A device name requires trusted device registration or a device ID');
+        }
+
         $sessionName = empty($sessionName) ? $this->_sessionName : $sessionName;
         $options = array(
             'account' => $username,
@@ -415,15 +449,38 @@ abstract class Client
             'session' => $sessionName,
             'format' => 'sid'
         );
-        $data = $this->request('API', 'Auth', 'auth.cgi', 'login', $options, 3);
+        if ($otpCode !== null) {
+            $options['otp_code'] = $otpCode;
+        }
+        if ($enableDeviceToken) {
+            $options['enable_device_token'] = 'yes';
+            $options['device_name'] = $deviceName;
+        } elseif ($deviceId !== null) {
+            $options['device_name'] = $deviceName;
+            $options['device_id'] = $deviceId;
+        }
+
+        // The DSM guide documents trusted device parameters from Auth version 6.
+        $usesModernAuth = $otpCode !== null || $deviceId !== null;
+        $data = $this->request('API', 'Auth', $usesModernAuth ? 'entry.cgi' : 'auth.cgi', 'login', $options, $usesModernAuth ? 6 : 3);
 
         $sid = is_array($data) ? ($data['sid'] ?? null) : null;
         if (!is_string($sid) || $sid === '' || preg_match('/[\s\x00-\x1f\x7f]/', $sid)) {
             throw new SynologyException('Missing or invalid session ID in the Synology login response');
         }
 
+        $did = $enableDeviceToken ? ($data['did'] ?? null) : null;
+        if ($did === '') {
+            $did = null;
+        }
+        if ($did !== null && (!is_string($did) || preg_match('/[\s\x00-\x1f\x7f]/', $did))) {
+            throw new SynologyException('Invalid device ID in the Synology login response');
+        }
+
         $this->_sid = $sid;
         $this->_sessionName = $sessionName;
+        $this->_deviceId = $did;
+        $this->_usesModernAuth = $usesModernAuth;
 
         return $this;
     }
@@ -440,12 +497,24 @@ abstract class Client
             return $this;
         }
 
-        $this->request('API', 'Auth', 'auth.cgi', 'logout', array(
+        $this->request('API', 'Auth', $this->_usesModernAuth ? 'entry.cgi' : 'auth.cgi', 'logout', array(
             'session' => $this->_sessionName
-        ));
+        ), $this->_usesModernAuth ? 6 : null);
         $this->_sid = null;
+        $this->_deviceId = null;
+        $this->_usesModernAuth = false;
 
         return $this;
+    }
+
+    /**
+     * Return the device ID issued during explicit registration for the current session.
+     *
+     * @return string|null The issued device ID, if Synology returned one.
+     */
+    public function getDeviceId(): ?string
+    {
+        return $this->_deviceId;
     }
 
     /**

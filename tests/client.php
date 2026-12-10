@@ -44,6 +44,7 @@ namespace Kazio73\SynologyApiClient\Client {
     function curl_exec(\stdClass $handle): string|false
     {
         parse_str(parse_url($handle->options[CURLOPT_URL], PHP_URL_QUERY), $params);
+        $params['_mock_path'] = parse_url($handle->options[CURLOPT_URL], PHP_URL_PATH);
         CurlMock::$requests[] = $params;
         $handle->response = array_shift(CurlMock::$responses) ?? throw new \RuntimeException('Unexpected cURL request');
         foreach ($handle->response[3] ?? [] as $header) {
@@ -94,6 +95,9 @@ namespace {
     const ACCOUNT = 'mock-account';
     const PASSWORD = 'mock-password & + /';
     const SID = 'mock-sid';
+    const OTP = '012345';
+    const DEVICE_NAME = 'mock-device-name';
+    const DEVICE_ID = 'mock-trusted-device-id';
     const LOGIN_RESPONSE = '{"success":true,"data":{"sid":"mock-sid"}}';
     const SUCCESS_RESPONSE = '{"success":true}';
 
@@ -119,7 +123,7 @@ namespace {
 
     function verifyNoSecrets(string $output): void
     {
-        foreach ([ACCOUNT, PASSWORD, urlencode(PASSWORD), SID, 'account=', 'passwd=', 'session=', 'format=', '_sid=', 'auth.cgi?', 'http://'] as $secret) {
+        foreach ([ACCOUNT, PASSWORD, urlencode(PASSWORD), SID, OTP, DEVICE_NAME, DEVICE_ID, 'account=', 'passwd=', 'session=', 'format=', '_sid=', 'otp_code=', 'enable_device_token=', 'device_name=', 'device_id=', 'auth.cgi?', 'entry.cgi?', 'http://'] as $secret) {
             check(!str_contains($output, $secret), 'Diagnostic output contained a request parameter');
         }
     }
@@ -135,6 +139,99 @@ namespace {
             [$login, $logout] = CurlMock::$requests;
             check($login['session'] === 'FileStation' && $logout['session'] === 'FileStation', 'Session name mismatch');
             check($login['format'] === 'sid' && $logout['_sid'] === SID, 'Expected SID authentication');
+            check($login['version'] === '3' && $login['_mock_path'] === '/webapi/auth.cgi', 'Expected the existing password-only login endpoint');
+            foreach (['otp_code', 'enable_device_token', 'device_name', 'device_id'] as $option) {
+                check(!isset($login[$option]), 'Password-only login sent a 2FA parameter');
+            }
+        },
+        'OTP login uses Auth v6 without enabling a device token' => static function (Client $client): void {
+            CurlMock::$responses = [
+                ['{"success":true,"data":{"sid":"mock-sid","did":"mock-trusted-device-id"}}'],
+                [SUCCESS_RESPONSE],
+            ];
+            check($client->connect(ACCOUNT, PASSWORD, otpCode: OTP) === $client, 'Expected OTP login to return the client');
+            check($client->getDeviceId() === null, 'Plain OTP login exposed an unsolicited device ID');
+            $client->disconnect();
+            [$login, $logout] = CurlMock::$requests;
+            check($login['otp_code'] === OTP, 'OTP must retain leading zeroes');
+            check(!isset($login['enable_device_token']) && !isset($login['device_id']) && !isset($login['device_name']), 'OTP must not enable a trusted device');
+            check($login['_mock_path'] === '/webapi/entry.cgi' && $login['version'] === '6', 'Expected the DSM login endpoint and version');
+            check($logout['_mock_path'] === '/webapi/entry.cgi' && $logout['version'] === '6' && $logout['_sid'] === SID, 'Expected matching DSM logout and session ID');
+        },
+        'trusted device registration and reuse redact all credentials' => static function (Client $client): void {
+            CurlMock::$responses = [
+                ['{"success":true,"data":{"sid":"mock-sid","did":"mock-trusted-device-id"}}'],
+                ['{"success":false,"error":{"code":404,"message":"012345 mock-trusted-device-id mock-sid"}}'],
+                [SUCCESS_RESPONSE],
+                ['{"success":false,"error":{"code":403,"message":"mock-trusted-device-id"}}'],
+                [LOGIN_RESPONSE],
+                [SUCCESS_RESPONSE],
+            ];
+            $client->activateDebug();
+            ob_start();
+            try {
+                $client->connect(ACCOUNT, PASSWORD, otpCode: OTP, enableDeviceToken: true, deviceName: DEVICE_NAME);
+                $deviceId = $client->getDeviceId();
+                check($deviceId === DEVICE_ID, 'Expected the issued device identifier');
+                $error = expectSynologyException(
+                    fn () => $client->connect(ACCOUNT, PASSWORD, otpCode: OTP),
+                    404,
+                    'Failed to authenticate two-step verification code'
+                );
+                check($client->getDeviceId() === DEVICE_ID && $client->getSessionId() === SID, 'A failed replacement login changed the active enrollment');
+                $client->disconnect();
+                check($client->getDeviceId() === null, 'Expected logout to clear the device identifier');
+                $reuseError = expectSynologyException(
+                    fn () => $client->connect(ACCOUNT, PASSWORD, deviceName: DEVICE_NAME, deviceId: $deviceId),
+                    403,
+                    'Two-step verification code required'
+                );
+                $client->connect(ACCOUNT, PASSWORD, deviceName: DEVICE_NAME, deviceId: $deviceId);
+                check($client->isConnected(), 'Expected trusted device login to establish a session');
+                $client->disconnect();
+            } finally {
+                $debug = ob_get_clean();
+            }
+            [$enrollment, $rejected, , , $reuse] = CurlMock::$requests;
+            check($enrollment['enable_device_token'] === 'yes' && $enrollment['otp_code'] === OTP, 'Expected explicit enrollment with OTP');
+            check($enrollment['device_name'] === DEVICE_NAME && !isset($enrollment['device_id']), 'Expected the enrollment device name');
+            check($rejected['otp_code'] === OTP, 'Expected the rejected OTP on the wire');
+            check($reuse['device_name'] === DEVICE_NAME && $reuse['device_id'] === DEVICE_ID, 'Expected trusted device credentials');
+            check(!isset($reuse['otp_code']) && !isset($reuse['enable_device_token']), 'Reuse must not enroll a new device');
+            check($reuse['version'] === '6' && $reuse['_mock_path'] === '/webapi/entry.cgi', 'Expected Auth v6 for device reuse');
+            check(str_contains($debug, 'SYNO.API.Auth'), 'Expected diagnostic metadata');
+            verifyNoSecrets($debug . $error . $reuseError);
+        },
+        'enrollment with no device ID still establishes the validated session' => static function (Client $client): void {
+            CurlMock::$responses = [[LOGIN_RESPONSE], [SUCCESS_RESPONSE]];
+            $client->connect(ACCOUNT, PASSWORD, otpCode: OTP, enableDeviceToken: true, deviceName: DEVICE_NAME);
+            check($client->isConnected() && $client->getDeviceId() === null, 'Expected a session without an issued device ID');
+            $client->disconnect();
+        },
+        'device ID cannot establish a session without a valid SID' => static function (Client $client): void {
+            CurlMock::$responses = [['{"success":true,"data":{"did":"mock-trusted-device-id"}}']];
+            $error = expectSynologyException(
+                fn () => $client->connect(ACCOUNT, PASSWORD, otpCode: OTP, enableDeviceToken: true, deviceName: DEVICE_NAME),
+                0,
+                'invalid session ID'
+            );
+            check(!$client->isConnected() && $client->getDeviceId() === null, 'Incomplete login must not expose a device ID');
+            verifyNoSecrets((string)$error);
+        },
+        'a malformed device ID is rejected before storing the session' => static function (Client $client): void {
+            CurlMock::$responses = [['{"success":true,"data":{"sid":"mock-sid","did":[]}}']];
+            expectSynologyException(
+                fn () => $client->connect(ACCOUNT, PASSWORD, otpCode: OTP, enableDeviceToken: true, deviceName: DEVICE_NAME),
+                0,
+                'Invalid device ID'
+            );
+            check(!$client->isConnected() && $client->getDeviceId() === null, 'Invalid device ID must not leave partial login state');
+        },
+        'invalid combinations never reach cURL' => static function (Client $client): void {
+            expectSynologyException(fn () => $client->connect(ACCOUNT, PASSWORD, enableDeviceToken: true, deviceName: DEVICE_NAME), 0, 'requires a one-time');
+            expectSynologyException(fn () => $client->connect(ACCOUNT, PASSWORD, deviceId: DEVICE_ID), 0, 'device name is required');
+            expectSynologyException(fn () => $client->connect(ACCOUNT, PASSWORD, otpCode: OTP, deviceName: DEVICE_NAME, deviceId: DEVICE_ID), 0, 'without a one-time code');
+            check(CurlMock::$requests === [], 'Invalid options started a request');
         },
         'custom session name and safe debugging' => static function (Client $client): void {
             CurlMock::$responses = [[LOGIN_RESPONSE], [SUCCESS_RESPONSE], ['mock response with ' . PASSWORD, 500]];
@@ -218,15 +315,22 @@ namespace {
             }
         },
         'explicit logout reports failures and permits retry' => static function (Client $client): void {
-            CurlMock::$responses = [[LOGIN_RESPONSE], ['{"success":false,"error":{"code":106}}'], [SUCCESS_RESPONSE]];
+            CurlMock::$responses = [
+                [LOGIN_RESPONSE],
+                ['{"success":false,"error":{"code":106}}'],
+                ['{"success":false,"error":{"code":402}}'],
+                [SUCCESS_RESPONSE],
+            ];
             $client->connect(ACCOUNT, PASSWORD);
             expectSynologyException(fn () => $client->disconnect(), 106, 'Session timeout');
+            expectSynologyException(fn () => $client->disconnect(), 402, 'Permission denied');
             check($client->isConnected(), 'Expected the session state to survive a failed logout');
             $client->disconnect();
         },
     ];
 
     $loginFailures = [
+        'OTP required' => [['{"success":false,"error":{"code":403}}'], 403, 'Two-step verification code required'],
         'authentication declined' => [['{"success":false,"error":{"code":400,"message":"mock-sid mock-account"}}'], 400, 'incorrect password'],
         'expired password uses the authentication error map' => [['{"success":false,"error":{"code":408}}'], 408, 'Expired password'],
         'unknown API error' => [['{"success":false,"error":{"code":"9876","message":"mock-sid"}}'], 9876, 'Unknown Synology API error'],
